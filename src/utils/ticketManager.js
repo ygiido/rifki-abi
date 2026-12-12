@@ -10,6 +10,19 @@ const { GuildConfig, Ticket } = require('../database/models');
 const { COLORS } = require('../config');
 const { buildTranscriptAttachment } = require('./transcript');
 
+// Çift bilet açılmasını önleyen bellek içi kilit
+const openingTickets = new Set();
+
+function sanitizeEmoji(input) {
+  if (!input || typeof input !== 'string') return '📩';
+  const trimmed = input.trim();
+  // Discord özel emojisi: <:isim:id> veya <a:isim:id>
+  if (/^<a?:[a-zA-Z0-9_]+:\d{17,20}>$/.test(trimmed)) return trimmed;
+  // Geçerli Unicode emoji kontrolü
+  if (/\p{Extended_Pictographic}/u.test(trimmed) && trimmed.length <= 12) return trimmed;
+  return '📩';
+}
+
 function getGuildColor(guildConfig) {
   if (guildConfig?.embedColor && /^#?[0-9A-Fa-f]{6}$/.test(guildConfig.embedColor)) {
     return parseInt(guildConfig.embedColor.replace('#', ''), 16);
@@ -49,149 +62,179 @@ function buildControlPanel(ticketId, claimedBy = null) {
 }
 
 async function openTicket({ client, guild, guildConfig, user, department, initialMessage }) {
-  // Bilet numarasını atomik artır
-  const updatedConfig = await GuildConfig.findOneAndUpdate(
-    { guildId: guild.id },
-    { $inc: { ticketCounter: 1 } },
-    { returnDocument: 'after' }
-  ).lean();
+  // Çift bilet race-condition koruması
+  if (openingTickets.has(user.id)) return null;
+  openingTickets.add(user.id);
 
-  const ticketNumber = updatedConfig.ticketCounter;
-  const deptName = department?.name || 'Genel Destek';
-  const targetCategoryId = department?.categoryId || updatedConfig.categoryId;
-  const targetStaffRoleId = department?.staffRoleId || updatedConfig.staffRoleId;
+  try {
+    const alreadyOpen = await Ticket.findOne({ userId: user.id, status: 'open' }).lean();
+    if (alreadyOpen) return alreadyOpen;
 
-  const permissionOverwrites = [
-    {
-      id: guild.roles.everyone.id,
-      deny: [PermissionFlagsBits.ViewChannel]
-    },
-    {
-      id: client.user.id,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ManageChannels,
-        PermissionFlagsBits.EmbedLinks,
-        PermissionFlagsBits.AttachFiles,
-        PermissionFlagsBits.ReadMessageHistory
-      ]
-    }
-  ];
+    // Bilet numarasını atomik artır
+    const updatedConfig = await GuildConfig.findOneAndUpdate(
+      { guildId: guild.id },
+      { $inc: { ticketCounter: 1 } },
+      { returnDocument: 'after' }
+    ).lean();
 
-  if (targetStaffRoleId && guild.roles.cache.has(targetStaffRoleId)) {
-    permissionOverwrites.push({
-      id: targetStaffRoleId,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.AttachFiles,
-        PermissionFlagsBits.EmbedLinks
-      ]
-    });
-  }
+    const ticketNumber = updatedConfig.ticketCounter;
+    const deptName = department?.name || 'Genel Destek';
+    let targetCategoryId = department?.categoryId || updatedConfig.categoryId;
+    const targetStaffRoleId = department?.staffRoleId || updatedConfig.staffRoleId;
 
-  const safeSlug = user.username.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14) || 'uye';
-  const channel = await guild.channels.create({
-    name: `bilet-${ticketNumber}-${safeSlug}`,
-    type: ChannelType.GuildText,
-    parent: targetCategoryId || undefined,
-    topic: `ModMail #${ticketNumber} | Üye: ${user.username} (${user.id}) | Departman: ${deptName}`,
-    permissionOverwrites
-  });
-
-  const ticket = await Ticket.create({
-    ticketNumber,
-    guildId: guild.id,
-    userId: user.id,
-    channelId: channel.id,
-    departmentName: deptName,
-    status: 'open',
-    lastActivityAt: new Date(),
-    messages: [
-      {
-        authorId: client.user.id,
-        authorTag: client.user.username,
-        direction: 'system',
-        content: `Bilet #${ticketNumber} (${deptName}) açıldı.`,
-        timestamp: new Date()
+    // Kategori sunucuda hâlâ mevcut mu kontrol et (silinmişse Unknown Channel hatasını önle)
+    if (targetCategoryId) {
+      const catExists =
+        guild.channels.cache.has(targetCategoryId) ||
+        Boolean(await guild.channels.fetch(targetCategoryId).catch(() => null));
+      if (!catExists) {
+        targetCategoryId = null;
       }
-    ]
-  });
-
-  // Kullanıcı istihbarat özetini hazırla
-  const member = await guild.members.fetch(user.id).catch(() => null);
-  const pastTicketsCount = await Ticket.countDocuments({ guildId: guild.id, userId: user.id });
-  const createdTs = Math.floor(user.createdTimestamp / 1000);
-  const accountDays = Math.floor((Date.now() - user.createdTimestamp) / (1000 * 60 * 60 * 24));
-  const newAccTag = accountDays < 14 ? ' ⚠️ **(Yeni Hesap)**' : '';
-
-  let joinInfo = 'Sunucuda değil';
-  let rolesInfo = 'Yok';
-  if (member) {
-    const joinedTs = member.joinedTimestamp ? Math.floor(member.joinedTimestamp / 1000) : null;
-    joinInfo = joinedTs ? `<t:${joinedTs}:R>` : 'Bilinmiyor';
-    const roles = member.roles.cache
-      .filter(r => r.id !== guild.id)
-      .sort((a, b) => b.position - a.position)
-      .first(8);
-    if (roles.length > 0) {
-      rolesInfo = roles.map(r => `<@&${r.id}>`).join(' ');
     }
-  }
 
-  const color = getGuildColor(updatedConfig);
-  const infoEmbed = new EmbedBuilder()
-    .setColor(color)
-    .setAuthor({ name: `${user.username} • Bilet #${ticketNumber}`, iconURL: user.displayAvatarURL() })
-    .setThumbnail(user.displayAvatarURL({ size: 256 }))
-    .setTitle(`📬 Yeni ModMail Talebi — ${deptName}`)
-    .setDescription(
-      `Bu kanalda normal yazdığınız mesajlar **İç Not** olarak kalır (üyeye gitmez).\n` +
-      `Üyeye cevap vermek için **` + '`/yanit`' + `**, **` + '`/s`' + `** (şablon) veya aşağıdaki butonları kullanın.`
-    )
-    .addFields(
-      { name: '👤 Kullanıcı', value: `<@${user.id}>\nID: \`${user.id}\``, inline: true },
-      { name: '📅 Hesap Kuruluş', value: `<t:${createdTs}:R>${newAccTag}`, inline: true },
-      { name: '🏠 Sunucu Katılım', value: `${joinInfo}\nToplam Bilet: \`${pastTicketsCount}\``, inline: true },
-      { name: '🏅 Roller', value: rolesInfo, inline: false }
-    )
-    .setFooter({ text: 'Rıfkı Abi ModMail' })
-    .setTimestamp();
+    const permissionOverwrites = [
+      {
+        id: guild.roles.everyone.id,
+        deny: [PermissionFlagsBits.ViewChannel]
+      },
+      {
+        id: client.user.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ManageChannels,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.ReadMessageHistory
+        ]
+      }
+    ];
 
-  const pingContent = targetStaffRoleId ? `<@&${targetStaffRoleId}> yeni destek talebi açıldı!` : null;
-  await channel.send({
-    content: pingContent,
-    embeds: [infoEmbed],
-    components: [buildControlPanel(ticket._id.toString())]
-  });
+    if (targetStaffRoleId && guild.roles.cache.has(targetStaffRoleId)) {
+      permissionOverwrites.push({
+        id: targetStaffRoleId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.EmbedLinks
+        ]
+      });
+    }
 
-  // Kullanıcıya DM hoş geldin mesajı
-  const welcomeText = updatedConfig.welcomeMessage ||
-    'Merhaba! Destek talebiniz yetkililerimize iletildi. En kısa sürede yanıt vereceğiz.';
+    const safeSlug = user.username.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14) || 'uye';
+    let channel;
+    try {
+      channel = await guild.channels.create({
+        name: `bilet-${ticketNumber}-${safeSlug}`,
+        type: ChannelType.GuildText,
+        parent: targetCategoryId || undefined,
+        topic: `ModMail #${ticketNumber} | Üye: ${user.username} (${user.id}) | Departman: ${deptName}`,
+        permissionOverwrites
+      });
+    } catch (err) {
+      console.error(`❌ [openTicket] Kanal oluşturulamadı (${guild.name}):`, err.message);
+      await user.send(
+        `❌ **${guild.name}** sunucusunda bilet kanalı açılamadı (botun \`Kanalları Yönet\` veya \`Rolleri Yönet\` izni eksik olabilir). Lütfen sunucu yöneticisine bildirin.`
+      ).catch(() => null);
+      return null;
+    }
 
-  const userWelcomeEmbed = new EmbedBuilder()
-    .setColor(color)
-    .setAuthor({ name: guild.name, iconURL: guild.iconURL() || undefined })
-    .setTitle(`📬 Bilet #${ticketNumber} Oluşturuldu (${deptName})`)
-    .setDescription(welcomeText)
-    .setFooter({ text: 'Buradan yazdığınız her mesaj yetkililere iletilir.' })
-    .setTimestamp();
-
-  await user.send({ embeds: [userWelcomeEmbed] }).catch(() => null);
-
-  // İlk mesajı ilet
-  if (initialMessage) {
-    await relayUserMessage({
-      client,
-      ticket,
-      message: initialMessage,
-      guildConfig: updatedConfig
+    const ticket = await Ticket.create({
+      ticketNumber,
+      guildId: guild.id,
+      userId: user.id,
+      channelId: channel.id,
+      departmentName: deptName,
+      status: 'open',
+      lastActivityAt: new Date(),
+      messages: [
+        {
+          authorId: client.user.id,
+          authorTag: client.user.username,
+          direction: 'system',
+          content: `Bilet #${ticketNumber} (${deptName}) açıldı.`,
+          timestamp: new Date()
+        }
+      ]
     });
-  }
 
-  return ticket;
+    // Kullanıcı istihbarat özetini hazırla
+    const member = await guild.members.fetch(user.id).catch(() => null);
+    const pastTicketsCount = await Ticket.countDocuments({ guildId: guild.id, userId: user.id });
+    const createdTs = Math.floor(user.createdTimestamp / 1000);
+    const accountDays = Math.floor((Date.now() - user.createdTimestamp) / (1000 * 60 * 60 * 24));
+    const newAccTag = accountDays < 14 ? ' ⚠️ **(Yeni Hesap)**' : '';
+
+    let joinInfo = 'Sunucuda değil';
+    let rolesInfo = 'Yok';
+    if (member) {
+      const joinedTs = member.joinedTimestamp ? Math.floor(member.joinedTimestamp / 1000) : null;
+      joinInfo = joinedTs ? `<t:${joinedTs}:R>` : 'Bilinmiyor';
+      const roles = member.roles.cache
+        .filter(r => r.id !== guild.id)
+        .sort((a, b) => b.position - a.position)
+        .first(8);
+      if (roles.length > 0) {
+        rolesInfo = roles.map(r => `<@&${r.id}>`).join(' ');
+      }
+    }
+
+    const color = getGuildColor(updatedConfig);
+    const infoEmbed = new EmbedBuilder()
+      .setColor(color)
+      .setAuthor({ name: `${user.username} • Bilet #${ticketNumber}`, iconURL: user.displayAvatarURL() })
+      .setThumbnail(user.displayAvatarURL({ size: 256 }))
+      .setTitle(`📬 Yeni ModMail Talebi — ${deptName}`)
+      .setDescription(
+        `Bu kanalda normal yazdığınız mesajlar **İç Not** olarak kalır (üyeye gitmez).\n` +
+        `Üyeye cevap vermek için **` + '`/yanit`' + `**, **` + '`/s`' + `** (şablon) veya aşağıdaki butonları kullanın.`
+      )
+      .addFields(
+        { name: '👤 Kullanıcı', value: `<@${user.id}>\nID: \`${user.id}\``, inline: true },
+        { name: '📅 Hesap Kuruluş', value: `<t:${createdTs}:R>${newAccTag}`, inline: true },
+        { name: '🏠 Sunucu Katılım', value: `${joinInfo}\nToplam Bilet: \`${pastTicketsCount}\``, inline: true },
+        { name: '🏅 Roller', value: rolesInfo, inline: false }
+      )
+      .setFooter({ text: 'Rıfkı Abi ModMail' })
+      .setTimestamp();
+
+    const pingContent = targetStaffRoleId ? `<@&${targetStaffRoleId}> yeni destek talebi açıldı!` : null;
+    await channel.send({
+      content: pingContent,
+      embeds: [infoEmbed],
+      components: [buildControlPanel(ticket._id.toString())]
+    });
+
+    // Kullanıcıya DM hoş geldin mesajı
+    const welcomeText = updatedConfig.welcomeMessage ||
+      'Merhaba! Destek talebiniz yetkililerimize iletildi. En kısa sürede yanıt vereceğiz.';
+
+    const userWelcomeEmbed = new EmbedBuilder()
+      .setColor(color)
+      .setAuthor({ name: guild.name, iconURL: guild.iconURL() || undefined })
+      .setTitle(`📬 Bilet #${ticketNumber} Oluşturuldu (${deptName})`)
+      .setDescription(welcomeText)
+      .setFooter({ text: 'Buradan yazdığınız her mesaj yetkililere iletilir.' })
+      .setTimestamp();
+
+    await user.send({ embeds: [userWelcomeEmbed] }).catch(() => null);
+
+    // İlk mesajı ilet
+    if (initialMessage) {
+      await relayUserMessage({
+        client,
+        ticket,
+        message: initialMessage,
+        guildConfig: updatedConfig
+      });
+    }
+
+    return ticket;
+  } finally {
+    openingTickets.delete(user.id);
+  }
 }
 
 async function relayUserMessage({ client, ticket, message, guildConfig }) {
@@ -461,6 +504,7 @@ async function runBackgroundChecks(client) {
 }
 
 module.exports = {
+  sanitizeEmoji,
   buildControlPanel,
   openTicket,
   relayUserMessage,

@@ -7,6 +7,7 @@ const {
 } = require('discord.js');
 const { GuildConfig } = require('../database/models');
 const { COLORS, LIMITS } = require('../config');
+const { sanitizeEmoji } = require('../utils/ticketManager');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -79,7 +80,7 @@ module.exports = {
 
       const name = interaction.options.getString('isim').trim();
       const description = interaction.options.getString('aciklama').trim();
-      const emoji = interaction.options.getString('emoji')?.trim() || '📩';
+      const emoji = sanitizeEmoji(interaction.options.getString('emoji'));
       const staffRole = interaction.options.getRole('yetkili-rol');
       const category = interaction.options.getChannel('kategori');
 

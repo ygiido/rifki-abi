@@ -38,6 +38,22 @@ module.exports = {
 
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
+    // Botun gerekli izinlerini önceden kontrol et (ManageChannels + ManageRoles şart)
+    const me = interaction.guild.members.me || (await interaction.guild.members.fetchMe().catch(() => null));
+    const missingPerms = [];
+    if (!me?.permissions.has(PermissionFlagsBits.ManageChannels)) missingPerms.push('Kanalları Yönet (`Manage Channels`)');
+    if (!me?.permissions.has(PermissionFlagsBits.ManageRoles)) missingPerms.push('Rolleri Yönet (`Manage Roles`)');
+    if (!me?.permissions.has(PermissionFlagsBits.ViewChannel)) missingPerms.push('Kanalları Görüntüle (`View Channels`)');
+    if (!me?.permissions.has(PermissionFlagsBits.SendMessages)) missingPerms.push('Mesaj Gönder (`Send Messages`)');
+
+    if (missingPerms.length > 0) {
+      return interaction.editReply({
+        content:
+          `❌ Kurulum için botun şu izinlere ihtiyacı var:\n• ${missingPerms.join('\n• ')}\n\n` +
+          'Lütfen sunucu rollerinden **Rıfkı Abi** rolüne bu izinleri verip `/kurulum` komutunu tekrar çalıştırın.'
+      });
+    }
+
     const staffRole = interaction.options.getRole('yetkili-rol');
     let category = interaction.options.getChannel('kategori');
     let logChannel = interaction.options.getChannel('log-kanali');

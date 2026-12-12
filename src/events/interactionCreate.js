@@ -11,6 +11,7 @@ const {
 const { GuildConfig, Ticket } = require('../database/models');
 const { COLORS } = require('../config');
 const {
+  sanitizeEmoji,
   buildControlPanel,
   openTicket,
   relayStaffReply,
@@ -45,6 +46,10 @@ module.exports = {
 
       // 2. DM SUNUCU SEÇİM MENÜSÜ
       if (interaction.isStringSelectMenu() && interaction.customId.startsWith('mm_select_guild_')) {
+        const alreadyOpen = await Ticket.findOne({ userId: interaction.user.id, status: 'open' }).lean();
+        if (alreadyOpen) {
+          return interaction.update({ content: 'ℹ️ Zaten açık bir biletiniz bulunuyor; mesajınızı doğrudan yazabilirsiniz.', embeds: [], components: [] });
+        }
         const guildId = interaction.values[0];
         const guild = client.guilds.cache.get(guildId);
         const cfg = await GuildConfig.findOne({ guildId }).lean();
@@ -71,7 +76,7 @@ module.exports = {
                 label: d.name.slice(0, 100),
                 value: d.id,
                 description: (d.description || 'Destek talebi').slice(0, 100),
-                emoji: d.emoji || '📩'
+                emoji: sanitizeEmoji(d.emoji)
               }))
             );
 
@@ -104,6 +109,10 @@ module.exports = {
 
       // 3. DM DEPARTMAN SEÇİM MENÜSÜ
       if (interaction.isStringSelectMenu() && interaction.customId.startsWith('mm_select_dept_')) {
+        const alreadyOpen = await Ticket.findOne({ userId: interaction.user.id, status: 'open' }).lean();
+        if (alreadyOpen) {
+          return interaction.update({ content: 'ℹ️ Zaten açık bir biletiniz bulunuyor; mesajınızı doğrudan yazabilirsiniz.', embeds: [], components: [] });
+        }
         const parts = interaction.customId.split('_');
         const guildId = parts[3];
         const deptId = interaction.values[0];

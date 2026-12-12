@@ -6,7 +6,7 @@ const {
 } = require('discord.js');
 const { GuildConfig, Ticket } = require('../database/models');
 const { COLORS } = require('../config');
-const { openTicket, relayUserMessage } = require('../utils/ticketManager');
+const { openTicket, relayUserMessage, sanitizeEmoji } = require('../utils/ticketManager');
 
 module.exports = {
   name: Events.MessageCreate,
@@ -133,7 +133,7 @@ module.exports = {
               label: d.name.slice(0, 100),
               value: d.id,
               description: (d.description || 'Destek talebi').slice(0, 100),
-              emoji: d.emoji || '📩'
+              emoji: sanitizeEmoji(d.emoji)
             }))
           );
 

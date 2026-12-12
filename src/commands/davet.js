@@ -14,7 +14,7 @@ module.exports = {
     .setDescription('Rıfkı Abi ModMail davet linkini ve canlı bot istatistiklerini gösterir.'),
 
   async execute(interaction, client) {
-    const inviteUrl = `https://discord.com/oauth2/authorize?client_id=${client.user.id}&permissions=268561488&scope=bot%20applications.commands`;
+    const inviteUrl = `https://discord.com/oauth2/authorize?client_id=${client.user.id}&permissions=268553296&scope=bot%20applications.commands`;
     const uptimeMin = Math.floor(process.uptime() / 60);
     const hours = Math.floor(uptimeMin / 60);
     const mins = uptimeMin % 60;
